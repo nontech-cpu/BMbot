@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 import httpx
 
-from lib.agent_tools import TOOL_SPECS, is_asr_noise, normalize_date_ddmmyyyy
+from lib.agent_tools import TOOL_SPECS, evaluate_invoice_completeness, is_asr_noise, normalize_date_ddmmyyyy
 from lib.storage import IST
 
 MAX_VOICE_SECONDS = int(os.getenv("MAX_VOICE_SECONDS", "120") or "120")
@@ -37,14 +37,15 @@ _AGENT_SYSTEM_PROMPT = (
     "RULES:\n"
     "1. Understand natural Hindi, Hinglish, and English commands from the manager. Call tools directly.\n"
     "2. Supplier State is Rajasthan (08). Intra-state (Rajasthan/08) = CGST + SGST; Inter-state = IGST (computed automatically by tools).\n"
-    "3. Call `update_invoice_info` for client name, billing address, GSTIN, state/place of supply, delivery location, invoice date, date of supply, reverse charge, service period.\n"
-    "4. Call `add_services` with the exact taxable value entered by the manager — SAC codes are auto-mapped from CBIC catalog (digital marketing/ads/brand mgmt -> 998361, AI automation/AI dev/web dev/app dev -> 998314, UI/UX/graphic/logo design -> 998391, SEO/IT consulting -> 998313, hosting -> 998315, video production -> 999612). Pass `explicit_sac` ONLY if manager stated a SAC number.\n"
-    "5. Call `set_discount_and_tax` for discounts (flat INR or %), custom GST rate, cess, or GST-inclusive flag.\n"
-    "6. If manager describes 2+ clients in ONE voice/text message, call `upsert_multiple_invoices`.\n"
-    "7. For editing existing saved client invoices -> call `load_client_invoice`.\n"
-    "8. For SAC lookup only -> call `lookup_sac_code`. For preview -> `show_invoice`. For final PDF -> apply edits FIRST + `generate_pdf_and_update_sheet`.\n"
-    "9. Call `start_new_invoice` ONLY on explicit reset ('new invoice', 'start fresh', '/new').\n"
-    "10. NEVER invent prices, GSTINs, addresses, or totals. Ask briefly if manager omitted a service's price."
+    "3. If CTX.state_name == 'COMPLETED' and the user asks to create a NEW/another bill or invoice (e.g. 'ek bill banana hai', 'naya bill', 'marketing aur AI automation ka bill') WITHOUT naming the previous client or saying edit/revise/update/change/show/regenerate, call `start_new_invoice` FIRST, then capture any services/client details mentioned.\n"
+    "4. Call `update_invoice_info` for client name, billing address, GSTIN (or 'unregistered'), state/place of supply, delivery location, invoice date, date of supply, reverse charge, service period.\n"
+    "5. Call `add_services` even when the manager omits a service's price — pass `amount: 0` so the bot remembers the service & SAC code and asks for the price. SAC codes are auto-mapped from CBIC catalog (digital marketing/ads/brand mgmt -> 998361, AI automation/AI dev/web dev/app dev -> 998314, UI/UX/graphic/logo design -> 998391, SEO/IT consulting -> 998313, hosting -> 998315, video production -> 999612). Pass `explicit_sac` ONLY if manager stated a SAC number.\n"
+    "6. Call `set_discount_and_tax` for discounts (flat INR or %), custom GST rate, cess, or GST-inclusive flag.\n"
+    "7. Call `skip_optional_fields` when manager says skip/baad mein/not needed for optional address, GSTIN, or service period.\n"
+    "8. If manager describes 2+ clients in ONE voice/text message, call `upsert_multiple_invoices`.\n"
+    "9. For editing existing saved client invoices -> call `load_client_invoice`.\n"
+    "10. For SAC lookup only -> call `lookup_sac_code`. For preview -> `show_invoice`. For final PDF -> apply edits FIRST + `generate_pdf_and_update_sheet` (ONLY when all required fields are present: client_name, services, amount>0, place_of_supply/state).\n"
+    "11. NEVER invent prices, GSTINs, addresses, states, or totals. Ask concisely in Hinglish for missing details."
 )
 
 _OFF_TOPIC_RE = re.compile(
@@ -85,19 +86,24 @@ def compact_context(
             f"{i+1}. {s.get('description')} [SAC {s.get('sac')}] ₹{s.get('amount')}"
             for i, s in enumerate(d["services"])
         ]
+    comp = evaluate_invoice_completeness(d)
     ctx: dict[str, Any] = {
         "today": datetime.now(IST).strftime("%d/%m/%Y"),
-        "state": snap,
+        "state_name": state or "IDLE",
+        "draft": snap,
+        "missing_required": comp["required_missing"],
+        "pending_amounts": comp["pending_amount_services"],
+        "missing_optional": comp["optional_missing"],
     }
-    if state:
-        ctx["awaiting"] = state
+    if comp["warnings"]:
+        ctx["warnings"] = comp["warnings"]
     if batch_queue and len(batch_queue) > 1:
         ctx["batch"] = [
             {"idx": i + 1, "client": b.get("client_name"), "services": len(b.get("services") or [])}
             for i, b in enumerate(batch_queue)
         ]
     if history:
-        ctx["recent"] = [{"u": str(h.get("u", ""))[:100], "b": str(h.get("b", ""))[:100]} for h in history[-2:]]
+        ctx["recent"] = [{"u": str(h.get("u", ""))[:120], "b": str(h.get("b", ""))[:140]} for h in history[-4:]]
     return json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))
 
 

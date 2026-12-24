@@ -26,13 +26,13 @@ app = Flask(__name__)
 
 @app.get("/")
 def index():
-    return jsonify({"ok": True, "service": "WTBC Beyond Marketing LLP GST Invoice Bot", "rev": "v1"})
+    return jsonify({"ok": True, "service": "WTBC Beyond Marketing LLP GST Invoice Bot", "rev": "v2"})
 
 
 @app.route("/api/webhook", methods=["GET", "POST"])
 def webhook():
     if request.method == "GET":
-        return jsonify({"ok": True, "service": "WTBC Beyond Marketing LLP GST Invoice Bot", "rev": "v1"})
+        return jsonify({"ok": True, "service": "WTBC Beyond Marketing LLP GST Invoice Bot", "rev": "v2"})
 
     expected_secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
     if expected_secret:

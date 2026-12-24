@@ -13,9 +13,13 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from lib.gst_engine import (
+    clean_gstin,
     compute_gst_totals,
+    detect_gstin_state_mismatch,
     format_inr,
     format_state_display,
+    is_unregistered_marker,
+    is_valid_gstin,
     lookup_sac_for_service,
     resolve_state_and_code,
     search_sac_catalog,
@@ -96,6 +100,8 @@ def new_empty_invoice_draft() -> dict[str, Any]:
         "cess_amount": 0.0,
         "tax_inclusive": False,
         "skipped_fields": [],
+        "skipped_optional": [],
+        "validation_warnings": [],
     }
 
 
@@ -116,15 +122,58 @@ def ensure_batch_queue(sess: dict[str, Any]) -> list[dict[str, Any]]:
     return q
 
 
-def missing_required_fields(draft: dict[str, Any]) -> list[str]:
-    missing: list[str] = []
+def evaluate_invoice_completeness(draft: dict[str, Any]) -> dict[str, Any]:
+    """
+    3-tier systematic GST Tax Invoice completeness check:
+    - required_missing: blocks PDF generation (client_name, services, service_amount, place_of_supply)
+    - optional_missing: asked once as recommended reminder, skippable (client_address, client_gstin, service_period)
+    - warnings: GSTIN format errors or GSTIN-vs-state mismatches
+    """
+    required_missing: list[str] = []
     if not str(draft.get("client_name") or "").strip():
-        missing.append("client_name")
-    if not draft.get("services"):
-        missing.append("services")
-    elif any(float(s.get("amount") or 0) <= 0 for s in draft.get("services", [])):
-        missing.append("service_amount")
-    return missing
+        required_missing.append("client_name")
+
+    svcs = draft.get("services") or []
+    pending_amt_svcs: list[str] = []
+    if not svcs:
+        required_missing.append("services")
+    else:
+        for s in svcs:
+            if float(s.get("amount") or 0) <= 0:
+                pending_amt_svcs.append(str(s.get("description") or "Service").strip())
+        if pending_amt_svcs:
+            required_missing.append("service_amount")
+
+    raw_gstin = str(draft.get("client_gstin") or "").strip()
+    valid_gstin = raw_gstin if is_valid_gstin(raw_gstin) else None
+    _, pos_code = resolve_state_and_code(
+        state_input=draft.get("place_of_supply") or draft.get("client_state"),
+        gstin=valid_gstin,
+        address=draft.get("client_address"),
+    )
+    if not pos_code:
+        required_missing.append("place_of_supply")
+
+    skipped = {str(x).strip().lower() for x in (draft.get("skipped_optional") or [])}
+    optional_missing: list[str] = []
+    if "client_address" not in skipped and not str(draft.get("client_address") or "").strip():
+        optional_missing.append("client_address")
+    if "client_gstin" not in skipped and not raw_gstin:
+        optional_missing.append("client_gstin")
+    if "service_period" not in skipped and not str(draft.get("service_period") or "").strip():
+        optional_missing.append("service_period")
+
+    return {
+        "ready_for_pdf": not required_missing,
+        "required_missing": required_missing,
+        "pending_amount_services": pending_amt_svcs,
+        "optional_missing": optional_missing,
+        "warnings": list(draft.get("validation_warnings") or []),
+    }
+
+
+def missing_required_fields(draft: dict[str, Any]) -> list[str]:
+    return evaluate_invoice_completeness(draft)["required_missing"]
 
 
 TOOL_SPECS: list[dict[str, Any]] = [
@@ -150,7 +199,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "add_services",
-        "description": "Add 1 or more services with their taxable amount (INR) entered by the manager. SAC code is automatically mapped from CBIC catalog (digital marketing -> 998361, AI automation / AI developer / web dev -> 998314, UI/UX & graphic design -> 998391, SEO/IT consulting -> 998313, hosting -> 998315, video production -> 999612). Pass explicit_sac only if manager specified a custom SAC.",
+        "description": "Add 1 or more services to the invoice. If the manager mentioned service(s) WITHOUT stating their price yet, pass amount=0 so the bot remembers the services & SAC codes and asks for the amounts. SAC code is auto-mapped from CBIC catalog (digital marketing/ads/brand mgmt -> 998361, AI automation/AI dev/web dev -> 998314, UI/UX & graphic design -> 998391, SEO/IT consulting -> 998313, hosting -> 998315, video production -> 999612). Pass explicit_sac only if manager specified a custom SAC.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -161,14 +210,28 @@ TOOL_SPECS: list[dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "description": {"type": "string", "description": "Actual service supplied"},
-                            "amount": {"type": "number", "description": "Taxable value (INR) entered by manager"},
+                            "amount": {"type": "number", "description": "Taxable value (INR) entered by manager, or 0 if not yet given"},
                             "explicit_sac": {"type": "string", "description": "Optional explicit 4/6-digit SAC override"},
                         },
-                        "required": ["description", "amount"],
+                        "required": ["description"],
                     },
                 },
             },
             "required": ["services"],
+        },
+    },
+    {
+        "name": "skip_optional_fields",
+        "description": "Mark optional/recommended invoice fields as skipped when manager says 'skip', 'baad mein', 'nahi chahiye', or 'unregistered' for address/GSTIN/service period.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "fields": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["client_address", "client_gstin", "service_period"]},
+                    "description": "Specific optional fields to skip; omit/empty to skip all remaining optional fields.",
+                },
+            },
         },
     },
     {
@@ -281,7 +344,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "generate_pdf_and_update_sheet",
-        "description": "Generate and send the final WTBC Beyond Marketing LLP GST Tax Invoice PDF(s) and log to Google Sheet. Pass scope='all' for multi-invoice batches.",
+        "description": "Generate and send the final WTBC Beyond Marketing LLP GST Tax Invoice PDF(s) and log to Google Sheet ONLY when required fields (client_name, services, amount>0, place_of_supply/state) are complete. Pass scope='all' for multi-invoice batches.",
         "parameters": {
             "type": "object",
             "properties": {"scope": {"type": "string", "description": "'active' or 'all'"}},
@@ -302,6 +365,7 @@ class InvoiceToolSession:
         self.updates: list[str] = []
         self.ui: dict[str, Any] = {
             "show_summary": False,
+            "show_intake": False,
             "show_batch": False,
             "generate_pdf": False,
             "generate_batch": False,
@@ -338,9 +402,11 @@ class InvoiceToolSession:
             self.sess["state"] = "CONFIRM"
 
     def _sync_state_fields(self, d: dict[str, Any]) -> None:
+        raw_gstin = str(d.get("client_gstin") or "").strip()
+        valid_g = raw_gstin if is_valid_gstin(raw_gstin) else None
         sn, sc = resolve_state_and_code(
             state_input=d.get("client_state"),
-            gstin=d.get("client_gstin"),
+            gstin=valid_g,
             address=d.get("client_address"),
         )
         if sc:
@@ -348,12 +414,18 @@ class InvoiceToolSession:
             d["client_state_code"] = sc
         pn, pc = resolve_state_and_code(
             state_input=d.get("place_of_supply") or sn,
-            gstin=d.get("client_gstin"),
+            gstin=valid_g,
             address=d.get("client_address"),
         )
         if pc:
             d["place_of_supply"] = format_state_display(pn, pc)
             d["place_of_supply_code"] = pc
+        # Re-evaluate mismatch warning (keep non-mismatch format warnings intact)
+        kept = [w for w in (d.get("validation_warnings") or []) if "match nahi kar rahe" not in w]
+        mm = detect_gstin_state_mismatch(valid_g, d.get("client_state") or d.get("place_of_supply"), d.get("client_address"))
+        if mm:
+            kept.append(mm)
+        d["validation_warnings"] = kept
 
     def execute(self, name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         args = args or {}
@@ -361,6 +433,8 @@ class InvoiceToolSession:
             return self._update_info(args)
         if name == "add_services":
             return self._add_services(args)
+        if name == "skip_optional_fields":
+            return self._skip_optional(args)
         if name == "modify_or_remove_services":
             return self._modify_services(args)
         if name == "set_discount_and_tax":
@@ -374,21 +448,47 @@ class InvoiceToolSession:
         if name == "load_client_invoice":
             return self._load_client(args)
         if name == "show_invoice":
+            comp = evaluate_invoice_completeness(self.draft)
             if len(self.batch_queue) > 1:
                 self.ui["show_batch"] = True
+            elif not comp["ready_for_pdf"]:
+                self.ui["show_intake"] = True
             else:
                 self.ui["show_summary"] = True
-            return {"ok": True, "totals": compute_gst_totals(self.draft), "missing": missing_required_fields(self.draft)}
+            return {"ok": True, "totals": compute_gst_totals(self.draft), "completeness": comp}
         if name == "generate_pdf_and_update_sheet":
             return self._generate(args)
         if name == "start_new_invoice":
             return self._start_new()
         return {"ok": False, "error": f"Unknown tool: {name}"}
 
+    def _skip_optional(self, args: dict[str, Any]) -> dict[str, Any]:
+        d = self._resolve_target(args)
+        allowed = ["client_address", "client_gstin", "service_period"]
+        req = args.get("fields") or allowed
+        skipped = list(d.get("skipped_optional") or [])
+        added_lbls = []
+        for f in req:
+            fk = str(f).strip().lower()
+            if fk in allowed and fk not in skipped:
+                skipped.append(fk)
+                if fk == "client_gstin" and not str(d.get("client_gstin") or "").strip():
+                    d["client_gstin"] = "Unregistered / N.A."
+                added_lbls.append(fk.replace("client_", "").replace("_", " ").title())
+        d["skipped_optional"] = skipped
+        if added_lbls:
+            self.updates.append(f"Skipped optional: {', '.join(added_lbls)}")
+            self.mutated = True
+        return {"ok": True, "skipped": skipped, "completeness": evaluate_invoice_completeness(d)}
+
     def _update_info(self, args: dict[str, Any]) -> dict[str, Any]:
         d = self._resolve_target(args)
         self._mark_revision_if_completed(d)
         changed: dict[str, Any] = {}
+        skipped = list(d.get("skipped_optional") or [])
+        warnings = [w for w in (d.get("validation_warnings") or []) if "GSTIN format" not in w]
+        d["validation_warnings"] = warnings
+
         for fld, lbl in [
             ("client_name", "Client"),
             ("client_address", "Address"),
@@ -399,13 +499,40 @@ class InvoiceToolSession:
             ("service_period", "Period"),
         ]:
             val = args.get(fld)
-            if isinstance(val, str) and val.strip() and not is_asr_noise(val):
-                clean = val.strip().upper() if fld == "client_gstin" else val.strip()
-                d[fld] = clean
-                changed[fld] = clean
-                self.updates.append(f"{lbl}: {clean}")
-                self.mutated = True
+            if not (isinstance(val, str) and val.strip() and not is_asr_noise(val)):
+                continue
+            if fld == "client_gstin":
+                if is_unregistered_marker(val):
+                    d["client_gstin"] = "Unregistered / N.A."
+                    changed["client_gstin"] = "Unregistered / N.A."
+                    self.updates.append("GSTIN: Unregistered / N.A.")
+                    self.mutated = True
+                    if "client_gstin" in skipped:
+                        skipped.remove("client_gstin")
+                else:
+                    cg = clean_gstin(val)
+                    if is_valid_gstin(cg):
+                        d["client_gstin"] = cg
+                        changed["client_gstin"] = cg
+                        self.updates.append(f"GSTIN: {cg}")
+                        self.mutated = True
+                        if "client_gstin" in skipped:
+                            skipped.remove("client_gstin")
+                    else:
+                        msg = f"GSTIN format '{cg or val.strip()}' invalid hai (15 chars, e.g. 27AAACS1234F1Z5) — check karke dubara bolein ya 'unregistered' bolein."
+                        d["validation_warnings"].append(msg)
+                        self.updates.append(f"⚠️ Invalid GSTIN: {val.strip()}")
+                        self.mutated = True
+                continue
+            clean = val.strip()
+            d[fld] = clean
+            changed[fld] = clean
+            self.updates.append(f"{lbl}: {clean}")
+            self.mutated = True
+            if fld in skipped:
+                skipped.remove(fld)
 
+        d["skipped_optional"] = skipped
         for dt_fld, lbl in [("invoice_date", "Invoice Date"), ("date_of_supply", "Date of Supply")]:
             raw_d = args.get(dt_fld)
             if isinstance(raw_d, str) and raw_d.strip():
@@ -425,12 +552,13 @@ class InvoiceToolSession:
             self.mutated = True
 
         self._sync_state_fields(d)
-        return {"ok": True, "changed": changed, "totals": compute_gst_totals(d), "missing": missing_required_fields(d)}
+        return {"ok": True, "changed": changed, "totals": compute_gst_totals(d), "completeness": evaluate_invoice_completeness(d)}
 
     def _add_services(self, args: dict[str, Any]) -> dict[str, Any]:
         d = self._resolve_target(args)
         self._mark_revision_if_completed(d)
         added = []
+        existing = d.setdefault("services", [])
         for s in args.get("services") or []:
             desc = str(s.get("description") or "").strip()
             if not desc:
@@ -440,17 +568,39 @@ class InvoiceToolSession:
             except (TypeError, ValueError):
                 amt = 0.0
             sac_info = lookup_sac_for_service(desc, explicit_sac=s.get("explicit_sac"))
+            # If matching service already exists with amount=0 and new amount>0, fill it in-place instead of duplicating
+            matched_pending = None
+            if amt > 0:
+                desc_low = desc.lower()
+                for ex_row in existing:
+                    if float(ex_row.get("amount") or 0) <= 0:
+                        el = str(ex_row.get("description") or "").lower()
+                        if desc_low == el or desc_low in el or el in desc_low or ex_row.get("sac") == sac_info["sac"]:
+                            matched_pending = ex_row
+                            break
+            if matched_pending is not None:
+                matched_pending["amount"] = amt
+                if len(desc) > len(str(matched_pending.get("description") or "")):
+                    matched_pending["description"] = desc
+                self.updates.append(f"Updated {matched_pending['description']} = {format_inr(amt)}")
+                added.append(matched_pending)
+                self.mutated = True
+                continue
+            # Avoid duplicate zero-amount entry on repeat mention
+            if amt <= 0 and any(str(ex.get("description") or "").lower() == desc.lower() and float(ex.get("amount") or 0) <= 0 for ex in existing):
+                continue
             row = {
                 "description": desc,
                 "sac": sac_info["sac"],
                 "sac_description": sac_info["sac_description"],
                 "amount": amt,
             }
-            d.setdefault("services", []).append(row)
-            self.updates.append(f"+ {desc} [SAC {row['sac']}] {format_inr(amt)}")
+            existing.append(row)
+            lbl = f"{format_inr(amt)}" if amt > 0 else "amount pending"
+            self.updates.append(f"+ {desc} [SAC {row['sac']}] ({lbl})")
             added.append(row)
             self.mutated = True
-        return {"ok": True, "added": added, "totals": compute_gst_totals(d)}
+        return {"ok": True, "added": added, "totals": compute_gst_totals(d), "completeness": evaluate_invoice_completeness(d)}
 
     def _modify_services(self, args: dict[str, Any]) -> dict[str, Any]:
         d = self._resolve_target(args)
@@ -536,9 +686,19 @@ class InvoiceToolSession:
             d["invoice_date"] = sh_date
             d["date_of_supply"] = normalize_date_ddmmyyyy(spec.get("date_of_supply")) or sh_date
             d["service_period"] = str(spec.get("service_period") or sh_period or "").strip()
-            for k in ("client_name", "client_address", "client_gstin", "client_state", "place_of_supply"):
+            for k in ("client_name", "client_address", "client_state", "place_of_supply"):
                 if spec.get(k):
-                    d[k] = str(spec[k]).strip().upper() if k == "client_gstin" else str(spec[k]).strip()
+                    d[k] = str(spec[k]).strip()
+            raw_g = str(spec.get("client_gstin") or "").strip()
+            if raw_g:
+                if is_unregistered_marker(raw_g):
+                    d["client_gstin"] = "Unregistered / N.A."
+                elif is_valid_gstin(raw_g):
+                    d["client_gstin"] = clean_gstin(raw_g)
+                else:
+                    d["validation_warnings"].append(
+                        f"GSTIN format '{clean_gstin(raw_g) or raw_g}' invalid hai (15 chars, e.g. 27AAACS1234F1Z5) — check karke dubara bolein ya 'unregistered' bolein."
+                    )
             if spec.get("discount_percent") is not None:
                 d["discount_percent"] = max(0.0, float(spec["discount_percent"]))
             elif spec.get("discount_inr") is not None:
@@ -604,15 +764,21 @@ class InvoiceToolSession:
         scope = str(args.get("scope") or "active").lower()
         q = self.batch_queue
         if scope == "all" or len(q) > 1:
-            not_ready = [d.get("client_name") or f"#{i+1}" for i, d in enumerate(q) if missing_required_fields(d)]
+            not_ready = [
+                f"{d.get('client_name') or f'#{i+1}'} ({', '.join(evaluate_invoice_completeness(d)['required_missing'])})"
+                for i, d in enumerate(q)
+                if not evaluate_invoice_completeness(d)["ready_for_pdf"]
+            ]
             if not_ready:
+                self.ui["show_intake"] = True
                 return {"ok": False, "ready": False, "not_ready": not_ready}
             self.ui["generate_batch"] = True
             return {"ok": True, "ready": True, "count": len(q)}
         d = self.draft
-        miss = missing_required_fields(d)
-        if miss:
-            return {"ok": False, "ready": False, "missing": miss}
+        comp = evaluate_invoice_completeness(d)
+        if not comp["ready_for_pdf"]:
+            self.ui["show_intake"] = True
+            return {"ok": False, "ready": False, "missing": comp["required_missing"], "pending_amount_services": comp["pending_amount_services"]}
         self.ui["generate_pdf"] = True
         return {"ok": True, "ready": True, "totals": compute_gst_totals(d)}
 

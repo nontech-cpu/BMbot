@@ -36,6 +36,57 @@ def get_services_catalog() -> list[dict[str, Any]]:
     return load_sac_catalog()["services"]
 
 
+_GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+_UNREGISTERED_MARKERS = {
+    "unregistered", "unreg", "na", "n/a", "none", "no", "no gst",
+    "no gstin", "nahi", "nahi hai", "nil", "not registered", "skip",
+}
+
+
+def clean_gstin(raw: str | None) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", str(raw or "")).upper()
+
+
+def is_unregistered_marker(raw: str | None) -> bool:
+    s = re.sub(r"\s+", " ", str(raw or "").strip().lower()).strip(" .")
+    return s in _UNREGISTERED_MARKERS or s == "unregistered / n.a."
+
+
+def is_valid_gstin(raw: str | None) -> bool:
+    g = clean_gstin(raw)
+    if not g or not _GSTIN_RE.match(g):
+        return False
+    states: dict[str, str] = load_sac_catalog()["states"]
+    return g[:2] in states
+
+
+def detect_gstin_state_mismatch(
+    gstin: str | None,
+    state_input: str | None = None,
+    address: str | None = None,
+) -> str | None:
+    """
+    Returns a warning message if a valid GSTIN's first 2 digits disagree
+    with the explicitly supplied state name/code or address.
+    """
+    g = clean_gstin(gstin)
+    if not is_valid_gstin(g):
+        return None
+    states: dict[str, str] = load_sac_catalog()["states"]
+    g_code = g[:2]
+    g_name = states[g_code]
+
+    if str(state_input or "").strip():
+        sn, sc = resolve_state_and_code(state_input=state_input, gstin=None, address=None)
+        if sc and sc != g_code:
+            return f"GSTIN state ({g_name} / {g_code}) aur State ({sn} / {sc}) match nahi kar rahe — please confirm karein."
+    if str(address or "").strip():
+        an, ac = resolve_state_and_code(state_input=None, gstin=None, address=address)
+        if ac and ac != g_code:
+            return f"GSTIN state ({g_name} / {g_code}) aur Address state ({an} / {ac}) match nahi kar rahe — please confirm karein."
+    return None
+
+
 def resolve_state_and_code(
     state_input: str | None = None,
     gstin: str | None = None,

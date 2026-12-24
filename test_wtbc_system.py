@@ -29,6 +29,8 @@ import lib.webhook_handler as wh
 from lib.gst_engine import (
     amount_to_words_inr,
     compute_gst_totals,
+    detect_gstin_state_mismatch,
+    is_valid_gstin,
     lookup_sac_for_service,
     resolve_state_and_code,
 )
@@ -142,9 +144,25 @@ def run_tests() -> None:
     assert "998361" in txt and "998314" in txt and "998391" in txt
     assert "50200126747180" in txt and "HDFC0000142" in txt
     assert "Yuvraj (DPIN: 09422366)" in txt
+    # Verify Amount in words label renders in SegoeBold (font family registered)
+    bold_hits = [
+        sp["font"]
+        for b in doc[0].get_text("dict")["blocks"]
+        for ln in b.get("lines", [])
+        for sp in ln.get("spans", [])
+        if "Amount in words:" in sp.get("text", "")
+    ]
+    assert any("bold" in f.lower() or "seguisb" in f.lower() for f in bold_hits), f"Expected bold label font, got {bold_hits}"
     out_png = scratch / "wtbc_gst_invoice_preview.png"
     doc[0].get_pixmap(dpi=150).save(out_png)
-    print(f"[PASS] WTBC 1-page A4 GST Tax Invoice PDF rendered ({len(pdf_bytes)} bytes) -> {out_png}")
+    print(f"[PASS] WTBC 1-page A4 GST Tax Invoice PDF rendered ({len(pdf_bytes)} bytes, bold label OK) -> {out_png}")
+
+    # 4b. GSTIN format & state mismatch validation unit checks
+    assert is_valid_gstin("27AAACN1234F1Z2") is True
+    assert is_valid_gstin("12345BAD") is False
+    assert detect_gstin_state_mismatch("27AAACN1234F1Z2", state_input="Rajasthan") is not None
+    assert detect_gstin_state_mismatch("27AAACN1234F1Z2", state_input="Maharashtra") is None
+    print("[PASS] GSTIN validation & state-mismatch detection verified!")
 
     # 5. Simulated Telegram Webhook Flow (auth, agent tool calling, batch, multimodal confirm, revision -R1)
     sent_msgs, sent_docs, sheet_calls = [], [], []
@@ -178,9 +196,12 @@ def run_tests() -> None:
          patch("lib.webhook_handler.log_batch_invoices_to_sheet", fake_batch_sheet), \
          patch.object(wh.tg, "download_file_bytes", return_value=(b"\xff\xd8FAKE", "slip.jpg")):
 
-        # Unauthorized blocked
+        # Unauthorized blocked (message, photo & callback — including non-whitelisted ID 8827291142)
         wh.process_telegram_update({"message": {"from": {"id": 9999}, "chat": {"id": 9999}, "text": "/new"}})
         assert "Access Denied" in sent_msgs[-1][1]
+        wh.process_telegram_update({"message": {"from": {"id": 8827291142}, "chat": {"id": 8827291142}, "photo": [{"file_id": "px", "file_size": 100}]}})
+        assert "Access Denied" in sent_msgs[-1][1]
+        wh.process_telegram_update({"callback_query": {"id": "cb_bad", "from": {"id": 8827291142}, "message": {"chat": {"id": 8827291142}, "message_id": 1}, "data": "inv:generate"}})
 
         # Single invoice via AI tool calls (Inter-State Maharashtra IGST)
         def fake_agent(k, c, u, ex):
@@ -206,6 +227,69 @@ def run_tests() -> None:
             assert sent_docs[0][1].startswith("WTBC_26-27_")
             assert "IGST 18%: ₹12,600.00" in sent_docs[0][3]
             assert "Grand Total: ₹82,600.00" in sent_docs[0][3]
+            assert get_user_session(1001)["state"] == "COMPLETED"
+
+        # CRITICAL REGRESSION TEST: Voice note after COMPLETED ("marketing aur AI automation ka ek bill banana hai.")
+        # MUST NOT print blank "Updated:" or stale "Nova Digital Pvt Ltd" — MUST start fresh & ask missing required fields!
+        sent_msgs.clear()
+        sent_docs.clear()
+
+        def fake_empty_or_partial_agent(k, c, u, ex):
+            ex("add_services", {"services": [{"description": "Digital Marketing", "amount": 0}, {"description": "AI Automation", "amount": 0}]})
+            return {"ok": True, "provider": "gemini", "tools": ["add_services"], "reply": ""}
+
+        with patch("lib.webhook_handler.transcribe_voice", return_value=("marketing aur AI automation ka ek bill banana hai.", "gemini_stt")), \
+             patch.object(ai_mod, "_run_gemini_agent", fake_empty_or_partial_agent):
+            wh.process_telegram_update({"message": {"from": {"id": 1001, "first_name": "Manager"}, "chat": {"id": 1001}, "voice": {"file_id": "v1", "duration": 4, "file_size": 16000}}})
+        s_after = get_user_session(1001)
+        assert s_after["state"] == "COLLECTING", s_after["state"]
+        assert s_after["prev_draft"]["client_name"] == "Nova Digital Pvt Ltd"
+        assert s_after["draft"]["client_name"] == ""
+        assert len(s_after["draft"]["services"]) == 2
+        assert len(s_after["history"]) == 1
+        combined_msgs = "\n".join(m[1] for m in sent_msgs)
+        assert "NEW GST TAX INVOICE — DETAILS REQUIRED" in combined_msgs
+        assert "amount pending" in combined_msgs
+        assert "Place of Supply" in combined_msgs
+        assert "GST TAX INVOICE SUMMARY" not in combined_msgs
+        assert "✅ *Updated:* \n" not in combined_msgs
+
+        # Attempt to click Generate PDF while still missing client/amounts/state -> BLOCKED!
+        sent_docs.clear()
+        wh.process_telegram_update({"callback_query": {"id": "cb_blk", "from": {"id": 1001, "first_name": "Manager"}, "message": {"chat": {"id": 1001}, "message_id": 5}, "data": "inv:generate"}})
+        assert len(sent_docs) == 0, "PDF generation MUST be blocked when required fields are missing!"
+
+        # Follow-up fills client, state, bad GSTIN (rejected with warning!) & pending amounts in-place (no dupes!)
+        sent_msgs.clear()
+
+        def fake_followup_agent(k, c, u, ex):
+            assert "recent" in c, "Rolling history must be passed to agent!"
+            ex("update_invoice_info", {"client_name": "Sharma Tech", "client_state": "Rajasthan", "client_gstin": "BADGSTIN123"})
+            ex("add_services", {"services": [{"description": "Digital Marketing", "amount": 20000}, {"description": "AI Automation", "amount": 50000}]})
+            return {"ok": True, "provider": "gemini", "tools": ["update_invoice_info", "add_services"], "reply": ""}
+
+        with patch.object(ai_mod, "_run_gemini_agent", fake_followup_agent):
+            wh.process_telegram_update({"message": {"from": {"id": 1001, "first_name": "Manager"}, "chat": {"id": 1001}, "text": "Sharma Tech Rajasthan, GSTIN BADGSTIN123, 20000 aur 50000"}})
+        s_ready = get_user_session(1001)
+        assert s_ready["state"] == "CONFIRM"
+        assert len(s_ready["draft"]["services"]) == 2, "Pending services must be filled in-place, not duplicated!"
+        assert s_ready["draft"]["validation_warnings"], "Invalid GSTIN must produce warning!"
+        last_sum = sent_msgs[-1][1]
+        assert "Optional missing:" in last_sum
+        assert "GSTIN format" in last_sum
+
+        # Click Skip Optional -> hides optional reminder!
+        wh.process_telegram_update({"callback_query": {"id": "cb_sk", "from": {"id": 1001, "first_name": "Manager"}, "message": {"chat": {"id": 1001}, "message_id": 8}, "data": "inv:skip_opt"}})
+        assert "Optional missing:" not in sent_msgs[-1][1]
+
+        # Test no-op voice note while COMPLETED doesn't dump empty Updated:
+        wh.process_telegram_update({"callback_query": {"id": "cb_ok2", "from": {"id": 1001, "first_name": "Manager"}, "message": {"chat": {"id": 1001}, "message_id": 9}, "data": "inv:generate"}})
+        assert len(sent_docs) == 1
+        sent_msgs.clear()
+        with patch.object(ai_mod, "_run_gemini_agent", lambda k, c, u, ex: {"ok": True, "provider": "gemini", "tools": [], "reply": ""}):
+            wh.process_telegram_update({"message": {"from": {"id": 1001, "first_name": "Manager"}, "chat": {"id": 1001}, "text": "hmm okay"}})
+        assert "Kuch change nahi hua" in sent_msgs[-1][1]
+        print("[PASS] Smart intake, COMPLETED auto-reset, PDF gate, GSTIN warning, rolling history & access control verified!")
 
         # Multi-invoice batch
         sent_docs.clear()

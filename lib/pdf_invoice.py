@@ -44,6 +44,13 @@ def _ensure_fonts() -> None:
     pdfmetrics.registerFont(TTFont("Segoe", str(reg_path)))
     pdfmetrics.registerFont(TTFont("SegoeBold", str(bold_path)))
     pdfmetrics.registerFont(TTFont("SegoeItalic", str(ital_path if ital_path.exists() else reg_path)))
+    pdfmetrics.registerFontFamily(
+        "Segoe",
+        normal="Segoe",
+        bold="SegoeBold",
+        italic="SegoeItalic",
+        boldItalic="SegoeBold",
+    )
     _FONTS_READY = True
 
 

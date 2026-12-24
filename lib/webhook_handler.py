@@ -13,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 from datetime import datetime
@@ -22,6 +23,7 @@ from lib import telegram_api as tg
 from lib.agent_tools import (
     InvoiceToolSession,
     ensure_batch_queue,
+    evaluate_invoice_completeness,
     is_asr_noise,
     new_empty_invoice_draft,
     normalize_date_ddmmyyyy,
@@ -91,8 +93,131 @@ def _assign_invoice_no(draft: dict[str, Any]) -> str:
     return draft["invoice_no"]
 
 
+_REQUIRED_LABELS = {
+    "client_name": "Client / Legal Name",
+    "services": "Service description(s) (e.g. Digital Marketing, AI Automation)",
+    "service_amount": "Taxable Amount (₹) for pending service(s)",
+    "place_of_supply": "Client State / Place of Supply (CGST+SGST vs IGST ke liye)",
+}
+_OPTIONAL_LABELS = {
+    "client_address": "Billing Address",
+    "client_gstin": "GSTIN (ya 'unregistered')",
+    "service_period": "Service Period (e.g. Dec 2026)",
+}
+
+_NEW_BILL_INTENT_RE = re.compile(
+    r"\b(?:new|fresh|naya|nayi|ek\s+aur|another|ek)\s+(?:gst\s+)?(?:tax\s+)?(?:bill|invoice)\b"
+    r"|\b(?:bill|invoice)\s+(?:banana|banao|banani|create|make|start)\b",
+    re.IGNORECASE,
+)
+_EDIT_PREV_RE = re.compile(
+    r"\b(?:edit|update|change|revise|revision|fix|correct|regenerate|re-?generate|reissue|dubara|wapas|"
+    r"same|iska|iskaa|is\s+bill|is\s+invoice|ye\s+bill|ye\s+invoice|pichla|previous|last|"
+    r"discount|gst\s*rate|gstin|address|period|remove|delete|hatao|show|dikhao|bhejo|download)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_fresh_bill_intent(text: str, prev_client: str = "") -> bool:
+    t = (text or "").strip()
+    if not t or not _NEW_BILL_INTENT_RE.search(t):
+        return False
+    if _EDIT_PREV_RE.search(t):
+        return False
+    pc = (prev_client or "").strip().lower()
+    if pc:
+        tokens = [w for w in re.split(r"[^a-z0-9]+", pc) if len(w) >= 4 and w not in {"pvt", "ltd", "llp", "inc", "tech", "media", "private", "limited", "solutions"}]
+        tl = t.lower()
+        if pc in tl or any(tok in tl for tok in tokens):
+            return False
+    return True
+
+
+def _push_history(sess: dict[str, Any], user_text: str, bot_text: str) -> None:
+    hist = list(sess.get("history") or [])
+    hist.append({"u": str(user_text or "")[:140], "b": str(bot_text or "")[:180]})
+    sess["history"] = hist[-6:]
+
+
+def _format_intake_card(draft: dict[str, Any], comp: dict[str, Any]) -> str:
+    lines = ["📝 *NEW GST TAX INVOICE — DETAILS REQUIRED*", "━━━━━━━━━━━━━━━━━━━━━━"]
+
+    captured: list[str] = []
+    if draft.get("client_name"):
+        captured.append(f"👤 Client: *{_md(draft['client_name'])}*")
+    if draft.get("place_of_supply") or draft.get("client_state"):
+        captured.append(f"📍 Place of Supply: `{_md(draft.get('place_of_supply') or draft.get('client_state'))}`")
+    if draft.get("client_address"):
+        captured.append(f"🏢 Address: {_md(draft['client_address'])}")
+    if draft.get("client_gstin"):
+        captured.append(f"🏛 GSTIN: `{_md(draft['client_gstin'])}`")
+    if draft.get("service_period"):
+        captured.append(f"🗓 Period: `{_md(draft['service_period'])}`")
+    svcs = draft.get("services") or []
+    if svcs:
+        captured.append("🧩 *Services:*")
+        for i, s in enumerate(svcs, start=1):
+            amt = float(s.get("amount") or 0)
+            amt_txt = f"`{format_inr(amt)}`" if amt > 0 else "⏳ _amount pending_"
+            captured.append(f"  {i}. {_md(s.get('description'))} [SAC `{s.get('sac')}`] — {amt_txt}")
+    if float(draft.get("discount_percent") or 0) > 0:
+        captured.append(f"🏷 Discount: `{draft['discount_percent']:g}%`")
+    elif float(draft.get("discount") or 0) > 0:
+        captured.append(f"🏷 Discount: `{format_inr(float(draft['discount']))}`")
+
+    if captured:
+        lines.append("*✅ Captured so far:*")
+        lines.extend(captured)
+        lines.append("")
+
+    if comp["warnings"]:
+        lines.append("*⚠️ Check / Warnings:*")
+        for w in comp["warnings"][:4]:
+            lines.append(f"• {_md(w)}")
+        lines.append("")
+
+    if comp["required_missing"]:
+        lines.append("*📋 Zaroori Details (PDF se pehle required):*")
+        for k in comp["required_missing"]:
+            if k == "service_amount" and comp["pending_amount_services"]:
+                names = ", ".join(_md(n) for n in comp["pending_amount_services"])
+                lines.append(f"• *Taxable Amount (₹):* {names}")
+            else:
+                lines.append(f"• {_REQUIRED_LABELS[k]}")
+        lines.append("")
+
+    if comp["optional_missing"]:
+        opt_txt = ", ".join(_OPTIONAL_LABELS[k] for k in comp["optional_missing"])
+        lines.append(f"ℹ️ *Optional (skip kar sakte ho):* {opt_txt}")
+
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "Voice ya text mein missing details ek saath bhej dein 👇",
+    ])
+    return "\n".join(lines)
+
+
+def _intake_keyboard(sess: dict[str, Any]) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    if sess.get("prev_draft"):
+        pc = str((sess["prev_draft"] or {}).get("client_name") or "Previous")[:20]
+        rows.append([{"text": f"🔄 Load Previous ({pc})", "callback_data": "inv:load_prev"}])
+    rows.append([{"text": "❌ Cancel", "callback_data": "inv:cancel"}])
+    return {"inline_keyboard": rows}
+
+
+def _send_intake(chat_id: int, sess: dict[str, Any], comp: dict[str, Any], message_id: int | None = None) -> None:
+    txt = _format_intake_card(sess["draft"], comp)
+    kb = _intake_keyboard(sess)
+    if message_id is not None:
+        tg.edit_message_text(chat_id, message_id, txt, reply_markup=kb)
+    else:
+        tg.send_message(chat_id, txt, reply_markup=kb)
+
+
 def _format_summary(draft: dict[str, Any]) -> str:
     totals = compute_gst_totals(draft)
+    comp = evaluate_invoice_completeness(draft)
     pos = draft.get("place_of_supply") or f"Rajasthan / {totals['place_of_supply_code']}"
     inv_no_lbl = draft.get("invoice_no") or "(auto: WTBC/FY/ID)"
     lines = [
@@ -138,32 +263,46 @@ def _format_summary(draft: dict[str, Any]) -> str:
     lines.extend([
         f"💰 *GRAND TOTAL: {format_inr(totals['grand_total'])}*{mode_tag}",
         f"📝 _{totals['amount_in_words']}_",
+    ])
+    if comp["warnings"]:
+        lines.append("")
+        for w in comp["warnings"][:3]:
+            lines.append(f"⚠️ _{_md(w)}_")
+    if comp["optional_missing"]:
+        opt_names = ", ".join(_OPTIONAL_LABELS[k].split(" (")[0] for k in comp["optional_missing"])
+        lines.append(f"\nℹ️ *Optional missing:* {opt_names} — add karein ya Skip dabayein.")
+    lines.extend([
         "━━━━━━━━━━━━━━━━━━━━━━",
         "Details check karein — edit bol/likh sakte hain ya PDF generate karein:",
     ])
     return "\n".join(lines)
 
 
-def _summary_keyboard() -> dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [{"text": "✅ Confirm & Generate Tax Invoice PDF", "callback_data": "inv:generate"}],
-            [
-                {"text": "➕ Add Service", "callback_data": "inv:add_service"},
-                {"text": "💰 Discount / GST Rate", "callback_data": "inv:charges"},
-            ],
-            [
-                {"text": "🔄 Toggle Inclusive/Exclusive", "callback_data": "inv:toggle_inc"},
-                {"text": "📝 Edit Client / Dates", "callback_data": "inv:edit_info"},
-            ],
-            [{"text": "❌ Cancel", "callback_data": "inv:cancel"}],
-        ]
-    }
+def _summary_keyboard(draft: dict[str, Any] | None = None) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = [
+        [{"text": "✅ Confirm & Generate Tax Invoice PDF", "callback_data": "inv:generate"}],
+        [
+            {"text": "➕ Add Service", "callback_data": "inv:add_service"},
+            {"text": "💰 Discount / GST Rate", "callback_data": "inv:charges"},
+        ],
+        [
+            {"text": "🔄 Toggle Inclusive/Exclusive", "callback_data": "inv:toggle_inc"},
+            {"text": "📝 Edit Client / Dates", "callback_data": "inv:edit_info"},
+        ],
+    ]
+    if draft and evaluate_invoice_completeness(draft)["optional_missing"]:
+        rows.append([
+            {"text": "⏭ Skip Optional", "callback_data": "inv:skip_opt"},
+            {"text": "❌ Cancel", "callback_data": "inv:cancel"},
+        ])
+    else:
+        rows.append([{"text": "❌ Cancel", "callback_data": "inv:cancel"}])
+    return {"inline_keyboard": rows}
 
 
 def _send_summary(chat_id: int, draft: dict[str, Any], message_id: int | None = None) -> None:
     txt = _format_summary(draft)
-    kb = _summary_keyboard()
+    kb = _summary_keyboard(draft)
     if message_id is not None:
         tg.edit_message_text(chat_id, message_id, txt, reply_markup=kb)
     else:
@@ -195,8 +334,13 @@ def _send_batch_summary(chat_id: int, user_id: int, sess: dict[str, Any], messag
 
 
 def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], draft: dict[str, Any], msg_id: int | None = None) -> None:
-    if not draft.get("services"):
-        tg.send_message(chat_id, "⚠️ Kam se kam 1 service add karein before generating PDF.")
+    comp = evaluate_invoice_completeness(draft)
+    if not comp["ready_for_pdf"]:
+        sess = get_user_session(user_id) or {"batch_queue": [draft], "active_idx": 0, "draft": draft, "history": []}
+        sess["draft"] = draft
+        sess["state"] = "COLLECTING"
+        save_user_session(user_id, sess)
+        _send_intake(chat_id, sess, comp, message_id=msg_id)
         return
     try:
         txt = "⏳ WTBC GST Tax Invoice PDF generate aur Google Sheet update ho rahi hai..."
@@ -258,6 +402,22 @@ def _execute_pdf_and_sheet(chat_id: int, user_id: int, user: dict[str, Any], dra
 
 
 def _execute_batch_pdfs(chat_id: int, user_id: int, user: dict[str, Any], queue: list[dict[str, Any]], msg_id: int | None = None) -> None:
+    not_ready = [
+        (i, d, evaluate_invoice_completeness(d))
+        for i, d in enumerate(queue)
+        if not evaluate_invoice_completeness(d)["ready_for_pdf"]
+    ]
+    if not_ready:
+        i0, d0, comp0 = not_ready[0]
+        sess = get_user_session(user_id) or {"batch_queue": queue, "active_idx": i0, "draft": d0, "history": []}
+        sess["batch_queue"] = queue
+        sess["active_idx"] = i0
+        sess["draft"] = d0
+        sess["state"] = "COLLECTING"
+        save_user_session(user_id, sess)
+        tg.send_message(chat_id, f"⚠️ Invoice #{i0+1} ({_md(d0.get('client_name') or 'Pending')}) abhi incomplete hai — pehle required details fill karein:")
+        _send_intake(chat_id, sess, comp0)
+        return
     valid = [d for d in queue if d.get("services")]
     if not valid:
         tg.send_message(chat_id, "⚠️ Kisi bhi invoice mein services nahi hain.")
@@ -345,17 +505,50 @@ def _promote_extracted(chat_id: int, user_id: int, sess: dict[str, Any]) -> None
     if len(q) > 1:
         _send_batch_summary(chat_id, user_id, sess)
     else:
-        sess["state"] = "CONFIRM"
-        save_user_session(user_id, sess)
-        _send_summary(chat_id, sess["draft"])
+        comp = evaluate_invoice_completeness(sess["draft"])
+        if not comp["ready_for_pdf"]:
+            sess["state"] = "COLLECTING"
+            save_user_session(user_id, sess)
+            _send_intake(chat_id, sess, comp)
+        else:
+            sess["state"] = "CONFIRM"
+            save_user_session(user_id, sess)
+            _send_summary(chat_id, sess["draft"])
 
 
 def _run_agent_turn(chat_id: int, user_id: int, user: dict[str, Any], sess: dict[str, Any], text: str | None = None, audio_bytes: bytes | None = None, mime_type: str = "audio/ogg") -> None:
     ensure_batch_queue(sess)
+    heard_raw = ""
+    is_voice = audio_bytes is not None
+    if is_voice:
+        try:
+            heard_raw, _ = transcribe_voice(audio_bytes, mime_type=mime_type)
+        except Exception:
+            tg.send_message(chat_id, "⚠️ AI service abhi busy hai ya STT keys missing hain. Dubara bolein ya type karein.")
+            return
+        if is_asr_noise(heard_raw):
+            tg.send_message(chat_id, "⚠️ Voice clear nahi sunai di. Dubara bolein ya type karein.")
+            return
+        text_in = heard_raw.strip()
+    else:
+        text_in = (text or "").strip()
+
+    # Deterministic auto-fresh guard: COMPLETED + new bill request (without editing/naming previous client)
+    if sess.get("state") == "COMPLETED":
+        prev_client = str((sess.get("draft") or {}).get("client_name") or "")
+        if _looks_like_fresh_bill_intent(text_in, prev_client):
+            sess["prev_draft"] = copy.deepcopy(sess.get("draft"))
+            fresh = new_empty_invoice_draft()
+            sess["batch_queue"] = [fresh]
+            sess["active_idx"] = 0
+            sess["draft"] = fresh
+            sess["state"] = "COLLECTING"
+            sess["history"] = []
+
     ts = InvoiceToolSession(sess)
     res = run_invoice_agent(
         draft=sess["draft"], history=sess.get("history"), tool_executor=ts.execute,
-        text=text, audio_bytes=audio_bytes, mime_type=mime_type,
+        text=text_in, audio_bytes=None, mime_type=mime_type,
         state=sess.get("state"), batch_queue=sess.get("batch_queue"),
     )
     if not res.get("ok"):
@@ -365,24 +558,26 @@ def _run_agent_turn(chat_id: int, user_id: int, user: dict[str, Any], sess: dict
         tg.send_message(chat_id, "⚠️ Voice clear nahi sunai di. Dubara bolein ya type karein.")
         return
 
-    transcript = str(res.get("transcript") or text or "").strip()
-    heard = f"🎤 *Suna:* _{_md(transcript)}_\n" if (audio_bytes is not None and transcript) else ""
+    transcript = str(res.get("transcript") or text_in or "").strip()
+    heard = f"🎤 *Suna:* _{_md(transcript)}_\n" if (is_voice and transcript) else ""
+    upd_line = f"✅ *Updated:* {_md(', '.join(ts.updates[:6]))}" if ts.updates else ""
 
     if res.get("provider") == "tier0_guard" and not ts.mutated:
         tg.send_message(chat_id, f"{heard}{res.get('reply')}")
         return
 
     if ts.ui.get("generate_batch"):
-        if heard or ts.updates:
-            tg.send_message(chat_id, f"{heard}✅ *Updated:* {_md(', '.join(ts.updates[:5]))}".strip())
+        if heard or upd_line:
+            tg.send_message(chat_id, f"{heard}{upd_line}".strip())
         _execute_batch_pdfs(chat_id, user_id, user, ensure_batch_queue(sess))
         return
     if ts.ui.get("generate_pdf"):
-        if heard or ts.updates:
-            tg.send_message(chat_id, f"{heard}✅ *Updated:* {_md(', '.join(ts.updates[:5]))}".strip())
+        if heard or upd_line:
+            tg.send_message(chat_id, f"{heard}{upd_line}".strip())
         _execute_pdf_and_sheet(chat_id, user_id, user, sess["draft"])
         return
     if ts.ui.get("show_batch") or (len(ensure_batch_queue(sess)) > 1 and ts.mutated):
+        _push_history(sess, transcript, f"Showed batch ({len(ensure_batch_queue(sess))} invoices)")
         _send_batch_summary(chat_id, user_id, sess)
         return
     if ts.ui.get("sac_results") and not ts.mutated:
@@ -390,16 +585,52 @@ def _run_agent_turn(chat_id: int, user_id: int, user: dict[str, Any], sess: dict
         lines = [f"{heard}🔍 *SAC Codes for `{_md(sr['query'])}`:*"]
         for r in sr["results"][:8]:
             lines.append(f"• *{_md(r['label'])}* → SAC `{r['sac']}` (`{r['gst_rate']:g}% GST`)")
+        _push_history(sess, transcript, f"Listed SAC codes for {sr['query']}")
+        save_user_session(user_id, sess)
         tg.send_message(chat_id, "\n".join(lines))
         return
+
+    comp = evaluate_invoice_completeness(sess["draft"])
+
+    # If required fields are still missing after reset/mutation/show_intake -> Smart Intake Card (never dump stale/incomplete invoice!)
+    if ts.ui.get("show_intake") or ts.ui.get("reset") or (ts.mutated and not comp["ready_for_pdf"]):
+        sess["state"] = "COLLECTING"
+        _push_history(sess, transcript, f"Asked missing required: {comp['required_missing']} pending={comp['pending_amount_services']}")
+        save_user_session(user_id, sess)
+        if heard or upd_line:
+            tg.send_message(chat_id, f"{heard}{upd_line}".strip())
+        _send_intake(chat_id, sess, comp)
+        return
+
     if res.get("reply") and not ts.updates:
+        if not comp["ready_for_pdf"] and sess.get("state") != "COMPLETED":
+            sess["state"] = "COLLECTING"
+        _push_history(sess, transcript, res["reply"])
+        save_user_session(user_id, sess)
         tg.send_message(chat_id, f"{heard}{_md(res['reply'])}")
         return
 
+    # Prevent blank 'Updated:' / stale COMPLETED fall-through
+    if not ts.updates and not res.get("reply"):
+        if sess.get("state") == "COLLECTING" or not comp["ready_for_pdf"]:
+            sess["state"] = "COLLECTING"
+            _push_history(sess, transcript, f"Re-prompted missing: {comp['required_missing']}")
+            save_user_session(user_id, sess)
+            if heard:
+                tg.send_message(chat_id, heard.strip())
+            _send_intake(chat_id, sess, comp)
+            return
+        _push_history(sess, transcript, "No change detected")
+        save_user_session(user_id, sess)
+        msg_no_chg = f"{heard}ℹ️ Kuch change nahi hua. Edit karne ke liye specific change bolein (e.g. 'discount 5000 karo'), ya naya banane ke liye `/new` likhein."
+        tg.send_message(chat_id, msg_no_chg)
+        return
+
     sess["state"] = "CONFIRM"
+    _push_history(sess, transcript, f"Updated: {', '.join(ts.updates[:4])}; opt_missing={comp['optional_missing']}")
     save_user_session(user_id, sess)
-    if heard or ts.updates:
-        tg.send_message(chat_id, f"{heard}✅ *Updated:* {_md(', '.join(ts.updates[:5]))}".strip())
+    if heard or upd_line:
+        tg.send_message(chat_id, f"{heard}{upd_line}".strip())
     _send_summary(chat_id, sess["draft"])
 
 
@@ -531,13 +762,10 @@ def _handle_message(msg: dict[str, Any]) -> None:
 
     if cmd == "/new":
         d = new_empty_invoice_draft()
-        save_user_session(user_id, {"state": "WAIT_WIZ_CLIENT", "batch_queue": [d], "active_idx": 0, "draft": d, "history": []})
-        tg.send_message(
-            chat_id,
-            "🆕 *Naya WTBC GST Tax Invoice*\n\n"
-            "Client name, address, GSTIN (optional), service(s) & price ek saath voice/text mein bhejein —\n"
-            "_(Example: `Acme Pvt Ltd, Mumbai Maharashtra, GSTIN 27ABCDE1234F1Z5, Digital Marketing 35000, AI Automation 50000, Period Dec 2026`)_",
-        )
+        prev = sess.get("draft") if (sess.get("draft") or {}).get("client_name") else sess.get("prev_draft")
+        new_sess = {"state": "COLLECTING", "batch_queue": [d], "active_idx": 0, "draft": d, "prev_draft": prev, "history": []}
+        save_user_session(user_id, new_sess)
+        _send_intake(chat_id, new_sess, evaluate_invoice_completeness(d))
         return
 
     st = sess.get("state")
@@ -562,10 +790,16 @@ def _handle_message(msg: dict[str, Any]) -> None:
             exp_sac = parts[2] if len(parts) >= 3 else None
             si = lookup_sac_for_service(desc, explicit_sac=exp_sac)
             sess["draft"].setdefault("services", []).append({"description": desc, "sac": si["sac"], "sac_description": si["sac_description"], "amount": amt})
-            sess["state"] = "CONFIRM"
+            comp = evaluate_invoice_completeness(sess["draft"])
+            sess["state"] = "CONFIRM" if comp["ready_for_pdf"] else "COLLECTING"
             save_user_session(user_id, sess)
-            _send_summary(chat_id, sess["draft"])
+            if comp["ready_for_pdf"]:
+                _send_summary(chat_id, sess["draft"])
+            else:
+                _send_intake(chat_id, sess, comp)
             return
+        sess["state"] = "COLLECTING" if not evaluate_invoice_completeness(sess["draft"])["ready_for_pdf"] else "CONFIRM"
+        save_user_session(user_id, sess)
 
     if st == "WAIT_CHARGES":
         low = text.lower()
@@ -650,10 +884,33 @@ def _handle_callback(cb: dict[str, Any]) -> None:
         sess["state"] = "CONFIRM"
         save_user_session(user_id, sess)
         _send_summary(chat_id, d)
+    elif data == "inv:skip_opt":
+        skipped = list(d.get("skipped_optional") or [])
+        for fk in ("client_address", "client_gstin", "service_period"):
+            if fk not in skipped and not str(d.get(fk) or "").strip():
+                skipped.append(fk)
+                if fk == "client_gstin":
+                    d["client_gstin"] = "Unregistered / N.A."
+        d["skipped_optional"] = skipped
+        save_user_session(user_id, sess)
+        _send_summary(chat_id, d, message_id=msg_id)
+    elif data == "inv:load_prev":
+        prev = sess.get("prev_draft")
+        if prev:
+            sess["batch_queue"] = [prev]
+            sess["active_idx"] = 0
+            sess["draft"] = prev
+            sess["state"] = "CONFIRM"
+            save_user_session(user_id, sess)
+            _send_summary(chat_id, prev, message_id=msg_id)
+        else:
+            tg.send_message(chat_id, "⚠️ Koi previous invoice available nahi hai.")
     elif data == "inv:new":
         fresh = new_empty_invoice_draft()
-        save_user_session(user_id, {"state": "WAIT_WIZ_CLIENT", "batch_queue": [fresh], "active_idx": 0, "draft": fresh, "history": []})
-        tg.send_message(chat_id, "🆕 Naya WTBC Tax Invoice — Client, Address, GSTIN, Services & Price voice/text mein bhejein:")
+        prev = d if d.get("client_name") else sess.get("prev_draft")
+        new_sess = {"state": "COLLECTING", "batch_queue": [fresh], "active_idx": 0, "draft": fresh, "prev_draft": prev, "history": []}
+        save_user_session(user_id, new_sess)
+        _send_intake(chat_id, new_sess, evaluate_invoice_completeness(fresh))
     elif data == "inv:cancel":
         clear_user_session(user_id)
         tg.edit_message_text(chat_id, msg_id, "❌ Draft cancelled. `/new` se naya shuru karein.")
