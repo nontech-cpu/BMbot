@@ -1,0 +1,220 @@
+{
+  "supplier": {
+    "legal_name": "WTBC BEYOND MARKETING LLP",
+    "subtitle": "Registered with limited liability under the Limited Liability Partnership Act, 2008",
+    "registered_office": "Plot No. 40, Road No. 2, Shiv Vihar Colony, Jodhpur City, Jodhpur City Police Station, Jodhpur, Rajasthan - 342001, India",
+    "llpin": "ADC-7488",
+    "gstin": "08AAFFW7928N1ZB",
+    "pan": "AAFFW7928N",
+    "tan": "JDHW00719F",
+    "email": "beyondmarketingindindia@gmail.com",
+    "phone": "8949732540",
+    "state_name": "Rajasthan",
+    "state_code": "08",
+    "bank": {
+      "account_holder": "WTBC BEYOND MARKETING LLP",
+      "bank_name": "HDFC Bank Limited",
+      "account_no": "50200126747180",
+      "ifsc": "HDFC0000142",
+      "branch": "Jodhpur, 9th D Road, Sardarpura, Jodhpur, Rajasthan - 342001",
+      "account_type": "Biz Pro Plus Account"
+    },
+    "signatory_text": "Authorised Signatory: Yuvraj (DPIN: 09422366), subject to authorisation"
+  },
+  "default_gst_rate": 18.0,
+  "services": [
+    {
+      "id": "digital_marketing",
+      "label": "Digital Marketing & Advertising Services",
+      "sac": "998361",
+      "sac_description": "Advertising Services",
+      "gst_rate": 18.0,
+      "keywords": [
+        "digital marketing", "advertising", "ad campaign", "social media marketing", "smm",
+        "social media management", "performance marketing", "brand management", "brand promotion",
+        "marketing retainer", "lead generation", "meta ads", "facebook ads", "instagram ads",
+        "google ads campaign", "ppc", "sem", "paid ads", "marketing campaign", "ad agency",
+        "influencer marketing", "email marketing", "whatsapp marketing", "creative campaign"
+      ]
+    },
+    {
+      "id": "internet_ad_space",
+      "label": "Sale of Internet Advertising Space",
+      "sac": "998365",
+      "sac_description": "Sale of Internet Advertising Space",
+      "gst_rate": 18.0,
+      "keywords": [
+        "internet advertising space", "ad space", "banner placement", "sponsored placement",
+        "online ad inventory", "media spend", "digital ad space", "website banner ad"
+      ]
+    },
+    {
+      "id": "ad_commission",
+      "label": "Media Buying / Advertising Commission",
+      "sac": "998362",
+      "sac_description": "Purchase or sale of advertising space or time, on commission",
+      "gst_rate": 18.0,
+      "keywords": [
+        "ad commission", "media buying commission", "advertising space commission", "agency commission"
+      ]
+    },
+    {
+      "id": "ai_automation",
+      "label": "AI Automation & AI Development Services",
+      "sac": "998314",
+      "sac_description": "IT Design and Development Services",
+      "gst_rate": 18.0,
+      "keywords": [
+        "ai automation", "ai developer", "ai development", "ai agent", "ai bot", "chatbot",
+        "whatsapp bot", "telegram bot", "llm", "machine learning", "ml", "workflow automation",
+        "n8n", "make automation", "zapier automation", "voice ai", "rag", "generative ai", "ai integration",
+        "automation system", "custom ai"
+      ]
+    },
+    {
+      "id": "web_development",
+      "label": "Web & Software Development Services",
+      "sac": "998314",
+      "sac_description": "IT Design and Development Services",
+      "gst_rate": 18.0,
+      "keywords": [
+        "web development", "website development", "web dev", "website", "full stack", "frontend",
+        "backend", "api development", "app development", "mobile app", "ios app", "android app",
+        "flutter", "react", "next js", "nextjs", "shopify", "wordpress", "ecommerce", "e-commerce",
+        "software development", "saas development", "custom software", "landing page", "crm development",
+        "erp development", "web design and development"
+      ]
+    },
+    {
+      "id": "ui_ux_design",
+      "label": "UI/UX & Graphic Design Services",
+      "sac": "998391",
+      "sac_description": "Specialty Design Services",
+      "gst_rate": 18.0,
+      "keywords": [
+        "ui/ux", "ui ux", "ui design", "ux design", "user interface", "user experience",
+        "figma", "wireframe", "prototype", "product design", "graphic design", "graphics",
+        "logo design", "logo", "brand identity", "branding", "brochure", "poster", "flyer",
+        "pitch deck", "presentation design", "packaging design", "social media creative", "creatives",
+        "carousel", "specialty design"
+      ]
+    },
+    {
+      "id": "it_consulting",
+      "label": "IT Consulting, SEO Strategy & Support Services",
+      "sac": "998313",
+      "sac_description": "IT Consulting and Support Services",
+      "gst_rate": 18.0,
+      "keywords": [
+        "it consulting", "tech consulting", "technical consulting", "seo", "search engine optimization",
+        "seo audit", "digital strategy", "marketing strategy", "analytics setup", "ga4", "gtm",
+        "it support", "technical support", "consulting", "advisory", "ai consulting"
+      ]
+    },
+    {
+      "id": "hosting_cloud",
+      "label": "Web Hosting & Cloud Infrastructure Services",
+      "sac": "998315",
+      "sac_description": "Hosting and IT Infrastructure Provisioning Services",
+      "gst_rate": 18.0,
+      "keywords": [
+        "web hosting", "hosting", "cloud", "aws", "vercel", "server", "vps", "domain",
+        "infrastructure provisioning", "database hosting", "deployment"
+      ]
+    },
+    {
+      "id": "it_maintenance",
+      "label": "IT Infrastructure & Maintenance (AMC)",
+      "sac": "998316",
+      "sac_description": "IT Infrastructure and Network Management Services",
+      "gst_rate": 18.0,
+      "keywords": [
+        "amc", "website maintenance", "maintenance", "network management", "server management",
+        "devops maintenance", "retainer support", "bug fixes"
+      ]
+    },
+    {
+      "id": "design_originals",
+      "label": "Design Originals & Master Brand Assets",
+      "sac": "998392",
+      "sac_description": "Design Originals",
+      "gst_rate": 18.0,
+      "keywords": [
+        "design original", "master asset", "brand guideline", "brand book", "design system"
+      ]
+    },
+    {
+      "id": "video_production",
+      "label": "Video Production & Editing Services",
+      "sac": "999612",
+      "sac_description": "Motion picture, video and television programme production services",
+      "gst_rate": 18.0,
+      "keywords": [
+        "video production", "video editing", "video shoot", "reels", "reel editing",
+        "motion graphics", "animation", "commercial video", "promo video", "film production",
+        "podcast editing", "youtube editing"
+      ]
+    },
+    {
+      "id": "event_media",
+      "label": "Event Photography & Videography",
+      "sac": "998383",
+      "sac_description": "Event photography and videography services",
+      "gst_rate": 18.0,
+      "keywords": [
+        "photography", "videography", "event shoot", "event photography", "event videography",
+        "product shoot", "photoshoot", "drone shoot"
+      ]
+    },
+    {
+      "id": "content_other",
+      "label": "Content Writing & Other Business Services",
+      "sac": "998399",
+      "sac_description": "Other professional, technical and business services n.e.c.",
+      "gst_rate": 18.0,
+      "keywords": [
+        "content writing", "copywriting", "blog writing", "script writing", "pr", "public relations",
+        "event management", "other service", "miscellaneous"
+      ]
+    }
+  ],
+  "states": {
+    "01": "Jammu and Kashmir",
+    "02": "Himachal Pradesh",
+    "03": "Punjab",
+    "04": "Chandigarh",
+    "05": "Uttarakhand",
+    "06": "Haryana",
+    "07": "Delhi",
+    "08": "Rajasthan",
+    "09": "Uttar Pradesh",
+    "10": "Bihar",
+    "11": "Sikkim",
+    "12": "Arunachal Pradesh",
+    "13": "Nagaland",
+    "14": "Manipur",
+    "15": "Mizoram",
+    "16": "Tripura",
+    "17": "Meghalaya",
+    "18": "Assam",
+    "19": "West Bengal",
+    "20": "Jharkhand",
+    "21": "Odisha",
+    "22": "Chhattisgarh",
+    "23": "Madhya Pradesh",
+    "24": "Gujarat",
+    "26": "Dadra and Nagar Haveli and Daman and Diu",
+    "27": "Maharashtra",
+    "29": "Karnataka",
+    "30": "Goa",
+    "31": "Lakshadweep",
+    "32": "Kerala",
+    "33": "Tamil Nadu",
+    "34": "Puducherry",
+    "35": "Andaman and Nicobar Islands",
+    "36": "Telangana",
+    "37": "Andhra Pradesh",
+    "38": "Ladakh",
+    "97": "Other Territory"
+  }
+}
